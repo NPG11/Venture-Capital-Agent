@@ -1,0 +1,11 @@
+.git
+.github
+.env
+**/__pycache__
+**/*.pyc
+*.db
+chroma_db
+tests
+frontend/node_modules
+frontend/dist
+backend/backend

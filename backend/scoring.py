@@ -12,8 +12,9 @@ def compute_final_score(scores: dict, risk_flags: list, stage: str) -> tuple[flo
 
     raw_score = sum(scores.get(dim, 0) * weights.get(dim, 0) for dim in DIMENSIONS)
 
-    critical_count = sum(1 for f in risk_flags if f.get("severity") == "critical")
-    moderate_count = sum(1 for f in risk_flags if f.get("severity") == "moderate")
+    severities = [str(f.get("severity", "")).strip().lower() for f in risk_flags]
+    critical_count = severities.count("critical")
+    moderate_count = severities.count("moderate")
     penalty = (critical_count * 0.3) + (moderate_count * 0.1)
 
     final_score = max(0.0, min(10.0, raw_score - penalty))

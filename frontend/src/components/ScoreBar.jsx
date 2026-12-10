@@ -1,6 +1,6 @@
 import { scoreBgColor } from '../utils'
 
-export default function ScoreBar({ label, score, rationale }) {
+export default function ScoreBar({ label, score, rationale, extra }) {
   const pct = score != null ? (score / 10) * 100 : 0
   const barColor = scoreBgColor(score)
 
@@ -19,7 +19,7 @@ export default function ScoreBar({ label, score, rationale }) {
         />
       </div>
       {rationale && (
-        <p className="text-xs text-gray-400 mt-1 leading-relaxed">{rationale}</p>
+        <p className="text-xs text-gray-400 mt-1 leading-relaxed">{rationale}{extra}</p>
       )}
     </div>
   )

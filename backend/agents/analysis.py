@@ -1,161 +1,106 @@
 import json
-import os
+import time
 
-import chromadb
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from backend.scoring import compute_final_score
+from backend.llm import content_text, get_llm, parse_json
+from backend.memory import similar_deals
+from backend.scoring import DIMENSIONS, compute_final_score
+from backend.sources import format_for_prompt
 from backend.state import AgentState
 
-CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
-
-SCORING_PROMPT = """You are a senior VC analyst. Score each dimension 0-10 based on the signals provided.
+SCORING_PROMPT = """You are a senior VC analyst. Score each dimension 0-10 from the evidence provided.
 Identify risk flags with severity "critical" or "moderate".
+Cite source ids (e.g. W2, F1, D1) for every rationale and risk flag. Missing evidence is itself a
+signal: score it conservatively and say so rather than assuming.
 
 Return ONLY valid JSON:
 {
-  "scores": {
-    "team": <0-10>,
-    "market": <0-10>,
-    "traction": <0-10>,
-    "moat": <0-10>,
-    "financial": <0-10>
-  },
-  "score_rationale": {
-    "team": "<one sentence>",
-    "market": "<one sentence>",
-    "traction": "<one sentence>",
-    "moat": "<one sentence>",
-    "financial": "<one sentence>"
-  },
+  "scores": {"team": <0-10>, "market": <0-10>, "traction": <0-10>, "moat": <0-10>, "financial": <0-10>},
+  "score_rationale": {"team": "<one sentence>", "market": "...", "traction": "...", "moat": "...", "financial": "..."},
+  "score_sources": {"team": ["W1"], "market": [], "traction": [], "moat": [], "financial": []},
   "risk_flags": [
-    {"severity": "critical or moderate", "label": "<short>", "detail": "<one sentence>"}
+    {"severity": "critical or moderate", "label": "<short>", "detail": "<one sentence>", "sources": ["W3"]}
   ]
 }"""
 
-MEMO_PROMPT = """You are a senior VC analyst writing a formal investment memo.
-Write a structured memo with these sections:
-1. Executive Summary
-2. Company & Product
-3. Team Assessment
-4. Market Opportunity
-5. Traction & Metrics
-6. Competitive Moat
-7. Financial Overview
-8. Risk Factors
-9. Comparable Deals
-10. Recommendation
+MEMO_PROMPT = """You are a senior VC analyst writing a formal investment memo in Markdown.
+Sections (## headings): Executive Summary, Company & Product, Team Assessment, Market Opportunity,
+Traction & Metrics, Competitive Moat, Financial Overview, Risk Factors, Comparable Deals, Recommendation.
 
-Be crisp and analytical. Base everything on the data provided. Max 800 words."""
-
-llm = ChatAnthropic(model="claude-sonnet-4-20250514")
+Citation rules (strict, this memo is fact-checked automatically afterwards):
+- End every factual sentence with the id(s) of the evidence that supports it: [W2] or [F1, D1].
+- Use only ids from the Evidence block. Never cite the research brief itself.
+- Use SEC figures [F*] over press estimates when both exist.
+- Opinions and the recommendation need no citation, but must follow from cited facts.
+- If evidence is missing, say it is unknown. Do not fill gaps.
+Be crisp and analytical. Max 750 words."""
 
 
-def _rag_retrieve(company: str, research: str) -> list[str]:
-    try:
-        client = chromadb.PersistentClient(path=CHROMA_PATH)
-        collection = client.get_or_create_collection("past_deals")
-        if collection.count() > 0:
-            query_text = f"{company} {(research or '')[:200]}"
-            results = collection.query(
-                query_texts=[query_text],
-                n_results=min(3, collection.count()),
-            )
-            return results["documents"][0]
-    except Exception:
-        pass
-    return []
-
-
-def _build_context(state: AgentState) -> str:
+def _context(state: AgentState) -> str:
     parts = []
     if state.get("research"):
-        parts.append(f"=== Research Brief ===\n{state['research']}")
+        parts.append(f"=== Research brief (citations refer to Evidence) ===\n{state['research']}")
     if state.get("structured_data"):
-        parts.append(f"=== Structured Data ===\n{json.dumps(state['structured_data'], indent=2)}")
+        parts.append(f"=== Structured data ===\n{json.dumps(state['structured_data'], indent=2)}")
     if state.get("filing_data"):
-        parts.append(f"=== SEC Filings ===\n{state['filing_data']}")
+        parts.append(f"=== SEC filings ===\n{state['filing_data']}")
     if state.get("similar_deals"):
-        deals_text = "\n---\n".join(state["similar_deals"])
-        parts.append(f"=== Comparable Past Deals ===\n{deals_text}")
+        parts.append("=== Comparable past deals (internal, not citable) ===\n" + "\n---\n".join(state["similar_deals"]))
+    parts.append(f"=== Evidence ===\n{format_for_prompt(state.get('sources') or [], max_chars=900)}")
     return "\n\n".join(parts)
 
 
-def run_analysis_agent(state: AgentState) -> AgentState:
-    company = state["company"]
-    stage = state["stage"]
-    errors = state.get("errors") or []
-
-    # Step 1: RAG retrieval
+def _clamp(v) -> float:
     try:
-        similar_deals = _rag_retrieve(company, state.get("research") or "")
-        state["similar_deals"] = similar_deals
+        return max(0.0, min(10.0, float(v)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def run_analysis_agent(state: AgentState) -> dict:
+    started = time.perf_counter()
+    company, stage = state["company"], state["stage"]
+    errors: list[str] = []
+    out: dict = {}
+
+    try:
+        out["similar_deals"] = similar_deals(company, state.get("research") or "")
     except Exception as e:
-        errors.append(f"RAG retrieval error: {e}")
-        state["similar_deals"] = []
+        errors.append(f"Comparable-deal lookup failed: {e}")
+        out["similar_deals"] = []
 
-    # Step 2: Scoring via Claude
+    scoring_state = {**state, **out}
+    context = _context(scoring_state)
+
     try:
-        context = _build_context(state)
-        human_msg = f"Company: {company}\nStage: {stage}\n\n{context}"
-
-        score_response = llm.invoke([
+        resp = get_llm("main").invoke([
             SystemMessage(content=SCORING_PROMPT),
-            HumanMessage(content=human_msg),
+            HumanMessage(content=f"Company: {company}\nStage: {stage}\n\n{context}"),
         ])
-        text = score_response.content.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
-
-        try:
-            parsed = json.loads(text)
-            scores = parsed.get("scores", {})
-            score_rationale = parsed.get("score_rationale", {})
-            risk_flags = parsed.get("risk_flags", [])
-        except json.JSONDecodeError:
-            scores = {}
-            score_rationale = {}
-            risk_flags = []
-            errors.append("Analysis agent: scoring JSON parse failure")
-
-        # Attach rationale to scores dict
-        full_scores = {**scores, "rationale": score_rationale}
-        state["scores"] = full_scores
-        state["risk_flags"] = risk_flags
-
-        # Step 3: Apply weighted scoring formula
-        final_score, verdict = compute_final_score(scores, risk_flags, stage)
-        state["final_score"] = final_score
-        state["verdict"] = verdict
-
+        parsed = parse_json(content_text(resp))
+        scores = {d: _clamp(parsed.get("scores", {}).get(d)) for d in DIMENSIONS}
+        risk_flags = [f for f in parsed.get("risk_flags", []) if isinstance(f, dict)]
+        out["scores"] = {**scores, "rationale": parsed.get("score_rationale", {}),
+                         "sources": parsed.get("score_sources", {})}
+        out["risk_flags"] = risk_flags
+        out["final_score"], out["verdict"] = compute_final_score(scores, risk_flags, stage)
     except Exception as e:
         errors.append(f"Analysis agent scoring error: {e}")
-        state["scores"] = {}
-        state["risk_flags"] = []
-        state["final_score"] = 0.0
-        state["verdict"] = "Pass"
+        out.update(scores={}, risk_flags=[], final_score=0.0, verdict="Pass")
 
-    # Step 4: Generate investment memo
     try:
-        context = _build_context(state)
-        memo_context = (
-            f"Company: {company}\nStage: {stage}\n"
-            f"Final Score: {state['final_score']}/10\nVerdict: {state['verdict']}\n"
-            f"Scores: {json.dumps(state.get('scores', {}), indent=2)}\n"
-            f"Risk Flags: {json.dumps(state.get('risk_flags', []), indent=2)}\n\n"
-            f"{context}"
+        header = (
+            f"Company: {company}\nStage: {stage}\nFinal score: {out['final_score']}/10\n"
+            f"Verdict: {out['verdict']}\nScores: {json.dumps(out['scores'])}\n"
+            f"Risk flags: {json.dumps(out['risk_flags'])}\n\n"
         )
-        memo_response = llm.invoke([
-            SystemMessage(content=MEMO_PROMPT),
-            HumanMessage(content=memo_context),
-        ])
-        state["memo"] = memo_response.content
+        resp = get_llm("main").invoke([SystemMessage(content=MEMO_PROMPT), HumanMessage(content=header + context)])
+        out["memo"] = content_text(resp)
     except Exception as e:
         errors.append(f"Analysis agent memo error: {e}")
-        state["memo"] = None
+        out["memo"] = None
 
-    state["errors"] = errors
-    return state
+    out["errors"] = errors
+    out["timings"] = {"analysis": round(time.perf_counter() - started, 2)}
+    return out
