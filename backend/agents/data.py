@@ -1,32 +1,30 @@
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
-import wikipedia
-import yfinance as yf
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from backend.llm import content_text, get_llm, parse_json
+from backend.sources import format_for_prompt, make_source
 from backend.state import AgentState
+from backend.tools import sec
 
-SYSTEM_PROMPT = """You are a VC data analyst extracting company information.
-From the raw data provided, extract as much as possible into this JSON structure.
+SYSTEM_PROMPT = """You are a VC data analyst extracting company facts from numbered sources.
 
 Rules:
-- If you see "raised $330 million" → set total_funding_usd to 330000000
-- If you see "valued at $10 billion" → set last_valuation_usd to 10000000000  
-- If you see "about 3,000 employees" → set employee_count to 3000
-- If you see a year like "founded in 2016" → set founded_year to 2016
-- For revenue like "$67M ARR" → set estimated_revenue_usd to 67000000
-- NEVER return null if there is any mention of the field anywhere in the text
-- Make reasonable inferences — if Series C is mentioned, stage is "series_c"
-- For key_investors extract any fund or firm names mentioned
+- "raised $330 million" -> total_funding_usd 330000000; "valued at $10 billion" -> last_valuation_usd 10000000000
+- "about 3,000 employees" -> employee_count 3000; "$67M ARR" -> estimated_revenue_usd 67000000
+- Only fill a field if a source states it. Otherwise use null. Do not guess.
+- For every non-null field, list the source ids that state it in field_sources.
 
 Return ONLY valid JSON with these exact keys:
 {
   "company_name": string,
   "founded_year": number | null,
   "headquarters": string | null,
+  "sector": string | null,
   "total_funding_usd": number | null,
   "last_valuation_usd": number | null,
   "last_funding_round": string | null,
@@ -37,37 +35,54 @@ Return ONLY valid JSON with these exact keys:
   "employee_growth_pct_6m": number | null,
   "key_investors": [string],
   "business_model": string | null,
-  "stage": "seed" | "series_a" | "series_b" | "growth" | "public" | null
+  "stage": "seed" | "series_a" | "series_b" | "growth" | "public" | null,
+  "field_sources": {"<field name>": ["D1"]}
 }"""
 
-llm = ChatAnthropic(model="claude-sonnet-4-20250514")
+YF_FIELDS = [
+    "longName", "sector", "industry", "fullTimeEmployees", "totalRevenue", "revenueGrowth",
+    "grossMargins", "marketCap", "enterpriseValue", "country", "city", "website", "longBusinessSummary",
+]
 
 
-def _fetch_wikipedia(company: str) -> str:
+def _fetch_wikipedia(company: str) -> dict | None:
+    import wikipedia
+
     try:
-        page = wikipedia.page(company)
-        return page.content[:3000]
+        hits = wikipedia.search(f"{company} company", results=3) or wikipedia.search(company, results=3)
+        for title in hits:
+            try:
+                page = wikipedia.page(title, auto_suggest=False)
+            except wikipedia.DisambiguationError:
+                continue
+            if company.lower().split()[0] in page.title.lower():
+                return {"title": f"Wikipedia: {page.title}", "url": page.url, "text": page.content[:4000]}
     except Exception:
-        return ""
+        pass
+    return None
 
 
-def _fetch_yfinance(company: str) -> dict:
+def _fetch_yfinance(ticker: str | None) -> dict | None:
+    if not ticker:
+        return None
     try:
-        ticker = company.upper().replace(" ", "")
-        info = yf.Ticker(ticker).info
-        return {k: info.get(k) for k in [
-            "longName", "sector", "industry", "fullTimeEmployees",
-            "totalRevenue", "revenueGrowth", "marketCap", "enterpriseValue",
-            "country", "city", "website", "longBusinessSummary",
-        ]}
+        import yfinance as yf
+
+        info = yf.Ticker(ticker).info or {}
+        data = {k: info.get(k) for k in YF_FIELDS if info.get(k) is not None}
+        if not data:
+            return None
+        text = "\n".join(f"{k}: {v}" for k, v in data.items())
+        return {"title": f"Yahoo Finance: {ticker}", "url": f"https://finance.yahoo.com/quote/{ticker}",
+                "text": text, "raw": data}
     except Exception:
-        return {}
+        return None
 
 
-def _fetch_clearbit(company: str) -> dict:
+def _fetch_clearbit(company: str) -> dict | None:
     api_key = os.environ.get("CLEARBIT_API_KEY", "")
     if not api_key:
-        return {}
+        return None
     try:
         domain = f"{company.lower().replace(' ', '')}.com"
         resp = requests.get(
@@ -76,46 +91,66 @@ def _fetch_clearbit(company: str) -> dict:
             timeout=10,
         )
         if resp.status_code == 200:
-            return resp.json()
+            return {"title": f"Clearbit: {domain}", "url": f"https://{domain}",
+                    "text": json.dumps(resp.json())[:4000]}
     except Exception:
         pass
-    return {}
+    return None
 
 
-def run_data_agent(state: AgentState) -> AgentState:
+def run_data_agent(state: AgentState) -> dict:
+    started = time.perf_counter()
     company = state["company"]
-    errors = state.get("errors") or []
+    errors: list[str] = []
+    sources = []
+    structured = None
 
     try:
-        wiki_text = _fetch_wikipedia(company)
-        yf_data = _fetch_yfinance(company)
-        clearbit_data = _fetch_clearbit(company)
-
-        human_msg = (
-            f"Company: {company}\n\n"
-            f"Wikipedia:\n{wiki_text}\n\n"
-            f"Yahoo Finance:\n{json.dumps(yf_data, indent=2)}\n\n"
-            f"Clearbit:\n{json.dumps(clearbit_data, indent=2)}"
-        )
-
-        response = llm.invoke([SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=human_msg)])
-        text = response.content.strip()
-
-        # Strip markdown code fences if present
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
-
         try:
-            state["structured_data"] = json.loads(text)
-        except json.JSONDecodeError:
-            state["structured_data"] = {"raw": response.content}
-            errors.append("Data agent: JSON parse failure, stored raw response")
+            registrant = sec.resolve_company(company)
+        except sec.SecLookupError:
+            registrant = None  # the filing agent reports this error
+        ticker = registrant["ticker"] if registrant else None
 
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            wiki_f = pool.submit(_fetch_wikipedia, company)
+            yf_f = pool.submit(_fetch_yfinance, ticker)
+            cb_f = pool.submit(_fetch_clearbit, company)
+            fetched = [
+                ("wikipedia", wiki_f.result()),
+                ("market_data", yf_f.result()),
+                ("company_data", cb_f.result()),
+            ]
+
+        for kind, item in fetched:
+            if item:
+                sources.append(make_source(f"D{len(sources) + 1}", kind, item["title"], item["url"], item["text"]))
+
+        if not sources:
+            errors.append("Data agent: no structured data sources found")
+            structured = {"company_name": company, "field_sources": {}}
+        else:
+            response = get_llm("fast").invoke([
+                SystemMessage(content=SYSTEM_PROMPT),
+                HumanMessage(content=f"Company: {company}\n\nSources:\n{format_for_prompt(sources, 4000)}"),
+            ])
+            try:
+                structured = parse_json(content_text(response))
+            except ValueError:
+                structured = {"company_name": company, "field_sources": {}}
+                errors.append("Data agent: JSON parse failure")
+
+        if ticker:
+            structured["ticker"] = ticker
+        yf_raw = next((item.get("raw") for kind, item in fetched if kind == "market_data" and item), None)
+        if yf_raw and not structured.get("sector"):
+            structured["sector"] = yf_raw.get("sector")
     except Exception as e:
         errors.append(f"Data agent error: {e}")
-        state["structured_data"] = None
 
-    state["errors"] = errors
-    return state
+    return {
+        "structured_data": structured,
+        "sources": sources,
+        "errors": errors,
+        "timings": {"data": round(time.perf_counter() - started, 2)},
+    }

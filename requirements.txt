@@ -1,20 +1,18 @@
-﻿fastapi
-uvicorn[standard]
-python-dotenv
-pydantic
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-dotenv>=1.0
+pydantic>=2.7
 
-langchain
-langchain-anthropic
-langchain-core
-langgraph
+langchain-anthropic>=1.4
+langchain-core>=1.4
+langgraph>=1.2
 
-tavily-python
-yfinance
-wikipedia
-requests
-beautifulsoup4
+tavily-python>=0.7
+yfinance>=0.2.40
+wikipedia>=1.4
+requests>=2.31
 
-chromadb
+chromadb>=1.0
 
-sqlalchemy
-psycopg2-binary
+sqlalchemy>=2.0
+psycopg2-binary>=2.9

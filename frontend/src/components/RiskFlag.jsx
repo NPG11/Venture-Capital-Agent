@@ -1,4 +1,4 @@
-export default function RiskFlag({ severity, label, detail }) {
+export default function RiskFlag({ severity, label, detail, extra }) {
   const dotColor = severity === 'critical' ? 'bg-red-500' : 'bg-amber-400'
   const borderColor = severity === 'critical' ? 'border-red-100' : 'border-amber-100'
   const bgColor = severity === 'critical' ? 'bg-red-50' : 'bg-amber-50'
@@ -10,7 +10,7 @@ export default function RiskFlag({ severity, label, detail }) {
       </div>
       <div>
         <p className="text-sm font-semibold text-gray-800">{label}</p>
-        <p className="text-xs text-gray-500 mt-0.5">{detail}</p>
+        <p className="text-xs text-gray-500 mt-0.5">{detail}{extra}</p>
       </div>
     </div>
   )

@@ -72,7 +72,7 @@ export default function Deals() {
           <table className="w-full text-sm">
             <thead className="bg-gray-50 border-b border-gray-200">
               <tr>
-                {['Company', 'Stage', 'Score', 'Verdict', 'Sector', 'Date', 'Actions'].map((h) => (
+                {['Company', 'Stage', 'Score', 'Verdict', 'Source-checked', 'Sector', 'Date', ''].map((h) => (
                   <th key={h} className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase tracking-wide">
                     {h}
                   </th>
@@ -81,7 +81,11 @@ export default function Deals() {
             </thead>
             <tbody>
               {filtered.map((deal, i) => (
-                <tr key={deal.id} className={`border-b border-gray-100 ${i % 2 === 0 ? '' : 'bg-gray-50/50'}`}>
+                <tr
+                  key={deal.id}
+                  onClick={() => navigate(`/deals/${deal.id}`)}
+                  className={`border-b border-gray-100 cursor-pointer hover:bg-indigo-50/40 ${i % 2 === 0 ? '' : 'bg-gray-50/50'}`}
+                >
                   <td className="px-4 py-3 font-medium text-gray-900">{deal.company}</td>
                   <td className="px-4 py-3 text-gray-500 capitalize">{deal.stage?.replace('_', ' ')}</td>
                   <td className={`px-4 py-3 font-semibold ${scoreColor(deal.final_score)}`}>
@@ -90,11 +94,14 @@ export default function Deals() {
                   <td className="px-4 py-3">
                     <VerdictBadge verdict={deal.verdict} />
                   </td>
+                  <td className="px-4 py-3 text-gray-500 tabular-nums">
+                    {deal.supported_pct != null ? `${Math.round(deal.supported_pct)}%` : '—'}
+                  </td>
                   <td className="px-4 py-3 text-gray-500">{deal.sector || '—'}</td>
                   <td className="px-4 py-3 text-gray-400">{formatDate(deal.analyzed_at)}</td>
                   <td className="px-4 py-3">
                     <button
-                      onClick={() => navigate('/', { state: { prefill: deal.company } })}
+                      onClick={() => navigate(`/deals/${deal.id}`)}
                       className="text-[#6366f1] hover:text-[#4f46e5] text-xs font-medium"
                     >
                       View

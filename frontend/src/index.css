@@ -7,3 +7,15 @@ body {
   background-color: #f9fafb;
   color: #111827;
 }
+
+/* Investment memo typography (no typography plugin installed) */
+.memo { font-size: 0.875rem; line-height: 1.65; color: #374151; }
+.memo h1, .memo h2 { font-size: 0.95rem; font-weight: 700; color: #111827; margin: 1.25rem 0 0.4rem; }
+.memo h3 { font-size: 0.875rem; font-weight: 600; color: #111827; margin: 1rem 0 0.3rem; }
+.memo > div > :first-child, .memo > :first-child { margin-top: 0; }
+.memo p { margin: 0.4rem 0; }
+.memo ul { list-style: disc; padding-left: 1.25rem; margin: 0.4rem 0; }
+.memo ol { list-style: decimal; padding-left: 1.25rem; margin: 0.4rem 0; }
+.memo li { margin: 0.15rem 0; }
+.memo strong { color: #111827; }
+.memo a:not(button) { color: #4f46e5; text-decoration: underline; }

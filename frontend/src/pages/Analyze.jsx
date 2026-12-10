@@ -1,17 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import { analyzeCompany } from '../api/client'
-import RiskFlag from '../components/RiskFlag'
-import ScoreBar from '../components/ScoreBar'
-import VerdictBadge from '../components/VerdictBadge'
-import { formatHeadcount, formatMoney, formatScore, scoreColor } from '../utils'
-
-const LOADING_MESSAGES = [
-  'Running research agent...',
-  'Pulling structured data...',
-  'Checking SEC filings...',
-  'Scoring and writing memo...',
-]
+import { useLocation } from 'react-router-dom'
+import { analyzeStream } from '../api/client'
+import DealReport from '../components/DealReport'
 
 const STAGES = [
   { value: 'seed', label: 'Seed' },
@@ -19,62 +9,75 @@ const STAGES = [
   { value: 'series_b', label: 'Series B' },
 ]
 
-const DIMENSIONS = ['team', 'market', 'traction', 'moat', 'financial']
+const AGENTS = [
+  { key: 'research', label: 'Web research', detail: 'Tavily search, 5 queries in parallel', parallel: true },
+  { key: 'data', label: 'Company data', detail: 'Wikipedia, Yahoo Finance, Clearbit', parallel: true },
+  { key: 'filing', label: 'SEC filings', detail: 'EDGAR XBRL financials and recent filings', parallel: true },
+  { key: 'analysis', label: 'Scoring and memo', detail: 'Weighted scores, risk flags, cited memo' },
+  { key: 'verify', label: 'Source check', detail: 'Every claim checked against its cited source' },
+]
 
 export default function Analyze() {
-  const [company, setCompany] = useState('')
+  const location = useLocation()
+  const [company, setCompany] = useState(location.state?.prefill || '')
   const [stage, setStage] = useState('series_a')
   const [loading, setLoading] = useState(false)
-  const [loadingMsg, setLoadingMsg] = useState(0)
+  const [steps, setSteps] = useState({})
+  const [elapsed, setElapsed] = useState(0)
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
-  const intervalRef = useRef(null)
+  const abortRef = useRef(null)
 
   useEffect(() => {
-    if (loading) {
-      intervalRef.current = setInterval(() => {
-        setLoadingMsg((m) => (m + 1) % LOADING_MESSAGES.length)
-      }, 4000)
-    } else {
-      clearInterval(intervalRef.current)
-    }
-    return () => clearInterval(intervalRef.current)
+    if (!loading) return undefined
+    const start = Date.now()
+    const t = setInterval(() => setElapsed((Date.now() - start) / 1000), 200)
+    return () => clearInterval(t)
   }, [loading])
 
+  useEffect(() => () => abortRef.current?.abort(), [])
+
   const handleAnalyze = async () => {
-    if (!company.trim()) return
+    if (!company.trim() || loading) return
+    abortRef.current = new AbortController()
     setLoading(true)
     setError(null)
     setResult(null)
-    setLoadingMsg(0)
+    setSteps({})
+    setElapsed(0)
     try {
-      const res = await analyzeCompany(company.trim(), stage)
-      setResult(res.data)
+      const deal = await analyzeStream(
+        company.trim(),
+        stage,
+        (step) => setSteps((s) => ({ ...s, [step.agent]: step })),
+        abortRef.current.signal,
+      )
+      setResult(deal)
     } catch (e) {
-      setError(e.response?.data?.detail || 'Analysis failed. Is the backend running at http://localhost:8000?')
+      if (e.name !== 'AbortError') {
+        setError(e.message === 'Failed to fetch'
+          ? 'Could not reach the backend. Is it running?'
+          : e.message || 'Analysis failed.')
+      }
     } finally {
       setLoading(false)
     }
   }
 
-  const scores = result?.scores || {}
-  const rationale = scores.rationale || {}
-  const riskFlags = result?.risk_flags || []
-  const sd = result?.structured_data || {}
-
   return (
-    <div className="max-w-5xl mx-auto px-6 py-10">
-      {/* Input Section */}
+    <div className="max-w-6xl mx-auto px-6 py-10">
       <div className="mb-8">
         <h1 className="text-2xl font-bold text-gray-900 mb-1">Deal Research</h1>
-        <p className="text-sm text-gray-500 mb-6">Run 4 AI agents on any company and get a full investment memo.</p>
+        <p className="text-sm text-gray-500 mb-6">
+          SEC filings, market data and web search in, a cited investment memo out. Every claim is checked against its source.
+        </p>
         <div className="flex gap-3 flex-wrap">
           <input
             type="text"
             value={company}
             onChange={(e) => setCompany(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleAnalyze()}
-            placeholder="Enter company name (e.g. Notion)"
+            placeholder="Company name or ticker (e.g. Snowflake, Ramp, NVDA)"
             className="flex-1 min-w-64 border border-gray-200 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#6366f1] focus:border-transparent"
           />
           <select
@@ -82,9 +85,7 @@ export default function Analyze() {
             onChange={(e) => setStage(e.target.value)}
             className="border border-gray-200 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#6366f1] bg-white"
           >
-            {STAGES.map((s) => (
-              <option key={s.value} value={s.value}>{s.label}</option>
-            ))}
+            {STAGES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
           </select>
           <button
             onClick={handleAnalyze}
@@ -96,135 +97,59 @@ export default function Analyze() {
         </div>
       </div>
 
-      {/* Loading State */}
-      {loading && (
-        <div className="bg-white border border-gray-200 rounded-xl p-8 text-center">
-          <div className="flex justify-center mb-4">
-            <div className="w-8 h-8 border-4 border-[#6366f1] border-t-transparent rounded-full animate-spin" />
-          </div>
-          <p className="text-sm font-medium text-gray-700 transition-all">{LOADING_MESSAGES[loadingMsg]}</p>
-          <p className="text-xs text-gray-400 mt-1">This takes 45–60 seconds — all 4 agents are running</p>
-        </div>
-      )}
+      {loading && <Progress steps={steps} elapsed={elapsed} />}
 
-      {/* Error State */}
       {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-4 py-3 text-sm mb-6">
-          {error}
-        </div>
+        <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-4 py-3 text-sm mb-6">{error}</div>
       )}
 
-      {/* Results */}
-      {result && !loading && (
-        <div className="space-y-6">
-          {/* Non-fatal errors */}
-          {result.errors?.length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-sm text-amber-700">
-              <strong>Warnings:</strong> {result.errors.join(' · ')}
-            </div>
-          )}
+      {result && !loading && <DealReport deal={result} />}
+    </div>
+  )
+}
 
-          {/* Hero row */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <MetricCard label="Overall Score">
-              <span className={`text-3xl font-bold ${scoreColor(result.final_score)}`}>
-                {formatScore(result.final_score)}
-              </span>
-              <span className="text-gray-400 text-sm"> / 10</span>
-            </MetricCard>
-            <MetricCard label="Verdict">
-              <VerdictBadge verdict={result.verdict} />
-            </MetricCard>
-            <MetricCard label="Total Funding">
-              <span className="text-xl font-semibold text-gray-800">
-                {formatMoney(sd.total_funding_usd)}
-              </span>
-            </MetricCard>
-            <MetricCard label="Headcount">
-              <span className="text-xl font-semibold text-gray-800">
-                {formatHeadcount(sd.employee_count)}
-              </span>
-            </MetricCard>
-          </div>
+function Progress({ steps, elapsed }) {
+  const collectorsDone = ['research', 'data', 'filing'].every((k) => steps[k])
+  const isRunning = (a) => !steps[a.key] && (a.parallel || (a.key === 'analysis' ? collectorsDone : steps.analysis))
 
-          {/* Two-column layout */}
-          <div className="grid md:grid-cols-2 gap-6">
-            {/* Left column */}
-            <div className="space-y-6">
-              {/* Dimension Scores */}
-              <Card title="Dimension Scores">
-                {DIMENSIONS.map((dim) => (
-                  <ScoreBar
-                    key={dim}
-                    label={dim.charAt(0).toUpperCase() + dim.slice(1)}
-                    score={scores[dim]}
-                    rationale={rationale[dim]}
-                  />
-                ))}
-              </Card>
-
-              {/* Risk Flags */}
-              <Card title="Risk Flags">
-                {riskFlags.length === 0 ? (
-                  <p className="text-sm text-gray-400">No significant risk flags identified.</p>
+  return (
+    <div className="bg-white border border-gray-200 rounded-xl p-6 max-w-xl">
+      <div className="flex justify-between items-baseline mb-4">
+        <p className="text-sm font-semibold text-gray-900">Running agents</p>
+        <p className="text-sm tabular-nums text-gray-500">{elapsed.toFixed(1)}s</p>
+      </div>
+      <ul className="space-y-3">
+        {AGENTS.map((a) => {
+          const done = steps[a.key]
+          const running = isRunning(a)
+          return (
+            <li key={a.key} className="flex items-start gap-3">
+              <span className="mt-0.5 w-4 h-4 flex-shrink-0 flex items-center justify-center">
+                {done ? (
+                  <span className="w-4 h-4 rounded-full bg-green-500 text-white text-[10px] flex items-center justify-center">✓</span>
+                ) : running ? (
+                  <span className="w-4 h-4 border-2 border-[#6366f1] border-t-transparent rounded-full animate-spin" />
                 ) : (
-                  riskFlags.map((f, i) => (
-                    <RiskFlag key={i} severity={f.severity} label={f.label} detail={f.detail} />
-                  ))
+                  <span className="w-3 h-3 rounded-full border-2 border-gray-200" />
                 )}
-              </Card>
-            </div>
-
-            {/* Right column — Memo */}
-            <div>
-              <Card title="Investment Memo">
-                {/* Verdict banner */}
-                <div className={`rounded-lg p-3 mb-4 text-sm font-medium ${
-                  result.verdict === 'Invest' ? 'bg-green-50 text-green-700' :
-                  result.verdict === 'Watch' ? 'bg-amber-50 text-amber-700' :
-                  'bg-red-50 text-red-700'
-                }`}>
-                  Verdict: <strong>{result.verdict}</strong> — Score {formatScore(result.final_score)} / 10
-                </div>
-                <div className="prose prose-sm max-w-none text-gray-700 leading-relaxed">
-                  <ReactMarkdown>{result.memo || 'No memo generated.'}</ReactMarkdown>
-                </div>
-              </Card>
-            </div>
-          </div>
-
-          {/* Similar deals */}
-          {result.similar_deals?.length > 0 && (
-            <Card title={`Comparable Deals (${result.similar_deals.length} found)`}>
-              <div className="flex gap-3 flex-wrap">
-                {result.similar_deals.map((deal, i) => (
-                  <div key={i} className="bg-gray-50 border border-gray-200 rounded-lg px-4 py-3 text-xs text-gray-600 max-w-xs">
-                    {deal}
-                  </div>
-                ))}
+              </span>
+              <div className="flex-1">
+                <p className={`text-sm font-medium ${done || running ? 'text-gray-900' : 'text-gray-400'}`}>
+                  {a.label}
+                  {a.parallel && <span className="ml-2 text-[10px] uppercase tracking-wide text-gray-400">parallel</span>}
+                </p>
+                <p className="text-xs text-gray-400">{a.detail}</p>
               </div>
-            </Card>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function MetricCard({ label, children }) {
-  return (
-    <div className="bg-white border border-gray-200 rounded-xl p-5">
-      <p className="text-xs text-gray-400 font-medium uppercase tracking-wide mb-2">{label}</p>
-      <div className="flex items-baseline gap-1">{children}</div>
-    </div>
-  )
-}
-
-function Card({ title, children }) {
-  return (
-    <div className="bg-white border border-gray-200 rounded-xl p-5">
-      <h3 className="text-sm font-semibold text-gray-900 mb-4">{title}</h3>
-      {children}
+              {done && (
+                <span className="text-xs text-gray-500 tabular-nums">
+                  {done.seconds != null ? `${done.seconds}s` : ''}
+                  {done.sources_found > 0 && ` · ${done.sources_found} sources`}
+                </span>
+              )}
+            </li>
+          )
+        })}
+      </ul>
     </div>
   )
 }
